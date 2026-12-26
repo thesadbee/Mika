@@ -1,3 +1,31 @@
+> **Mika Blue（个人非官方兼容分支）** · 基于 [`wangzan101/Mika`](https://github.com/wangzan101/Mika)（`v0.1.73` / `e128399`，Apache-2.0）构建，与任何高校或官方机构无隶属或背书关系。
+>
+> ### 相对原版的改动
+> - **修复第三方 OpenAI 兼容网关 HTTP 422（[#1616](https://github.com/wangzan101/Mika/issues/1616)）**：仅对官方 OpenAI（`https://api.openai.com`）与 Responses 接口发送 `prompt_cache_key`，对自定义 / 第三方 OpenAI 兼容网关（含北航算力平台等严格校验参数的网关）不再发送该字段，解决 `get_time` 工具试调用和对话报错 422 的问题。
+> - **独立共存安装**：应用名改为 **Mika Blue**、图标换为蓝底暖白配色，包名使用 `com.wangzan101.mika.dev`，可与原版 Mika 并排安装、不覆盖原版数据。
+> - **优化版构建（`perf`）**：关闭 `debuggable`（流畅度与正式版一致），在 [Releases](https://github.com/thesadbee/Mika/releases) 中同时提供 `arm64`（推荐绝大多数安卓手机，约 158 MB）与 `universal` 全架构通用包（约 170 MB）。
+>
+> ### 使用注意：北航算力平台吞吐量较慢（实测参考）
+>
+> 如果在 Mika Blue 中接入**北航算力平台 OpenAI 兼容网关**，可能会体感操作偏慢——实测**北航的 DeepSeek Flash 吞吐速率只有官方 DeepSeek Flash 的约 1/4**，这并非 Mika 的错觉。
+>
+> **测试条件**：同一句 200 字中文短文 prompt，`reasoning_effort=high`、`max_tokens=1024`、流式、无工具、无截图；两边各重复测 3 轮：
+>
+> | 路线 | 总耗时（3 轮） | 首字延迟 | 输出 tokens/s | reasoning tokens |
+> |---|---|---|---:|---:|
+> | **官方 `deepseek-flash`**（API Key 路线） | 2.94 / 1.91 / 2.66s，平均 **2.50s** | 平均约 1.9s | 90 / 124 / 155，平均 **≈123 tok/s** | 122 / 96 / 265 |
+> | **北航 `deepseek-v4.1-flash`** | 8.06 / 7.03 / 7.52s，平均 **7.54s** | 平均约 3.8s | 30 / 31 / 34，平均 **≈31.7 tok/s** | 119 / 67 / 98 |
+>
+> 同条件实测北航 GLM：
+> - **`GLM-5.3-Flash-hangzhou`**：6.62s、210 tokens、**31.7 tok/s**、0 reasoning tokens
+>
+> **结论**：
+> - 北航 GLM 与北航 DeepSeek Flash 同为 **~32 tok/s**，更像是**北航算力平台网关整体存在约 30 tokens/s 的吞吐上限**，并非单个模型或官方模型服务本身较慢。
+> - 官方 DeepSeek Flash 响应约 2–3 秒，北航同一模型要 7–8 秒，**单次调用慢约 3 倍**。
+> - Mika 一次「点击」前通常要经历观察屏幕 → 规划 → 调用工具 → 再看屏等多轮模型调用；按单轮约 8 秒叠加，整体动作很容易达到几十秒甚至一分钟。因此 Mika 内体感偏慢，确实包含北航模型网关吞吐速度的影响；如对响应速度敏感，建议切换官方 API 或更高吞吐的兼容服务。
+
+---
+
 <div align="center">
 
 <img src="docs/media/logo.png" alt="Mika" width="88" />

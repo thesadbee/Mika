@@ -1,5 +1,13 @@
 <!-- translated-from: README.md @ 4826ee1853c8 -->
 
+> **Mika Blue（个人非官方兼容分支）** · 基于 [`wangzan101/Mika`](https://github.com/wangzan101/Mika)（`v0.1.73` / `e128399`，Apache-2.0）构建，与任何高校或官方机构无隶属或背书关系。
+>
+> - **核心修复**：解决第三方 OpenAI 兼容网关因 `prompt_cache_key` 报错 HTTP 422 的问题（[#1616](https://github.com/wangzan101/Mika/issues/1616)）；独立包名 `com.wangzan101.mika.dev` 与蓝底暖白图标，可与原版 Mika 共存。
+> - **下载**：前往 [Releases](https://github.com/thesadbee/Mika/releases) 获取 `arm64`（推荐绝大多数手机）或 `universal` 全架构通用包。
+> - **北航算力平台吞吐量说明**：实测北航算力平台网关整体存在约 **30 tokens/s** 的吞吐上限（`deepseek-v4.1-flash` 平均 31.7 tok/s / 7.54s、`GLM-5.3-Flash-hangzhou` 31.7 tok/s / 6.62s，仅为官方 `deepseek-flash` ≈123 tok/s / 2.50s 的约 1/4）。由于 Mika 执行一次操作常需多轮模型调用，叠加后会明显变慢，完整实测数据见仓库首页 [README.md](../../README.md)。
+
+---
+
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
