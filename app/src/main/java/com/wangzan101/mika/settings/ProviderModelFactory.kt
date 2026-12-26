@@ -208,8 +208,9 @@ fun ProviderStore.modelForRoleConfig(
     if (!raw.canUseForChat() && configId !in _roles.value.referenced) return null
     val p = provider(raw.providerId)
     val listed = listedOf(raw)
+    val (adapterKind, adapterBase) = adapterFor(raw, listed?.endpoint)
     val source = UsageSource(raw.providerId, p?.name ?: raw.name, raw.model, UsagePurpose.of(role),
-        tariff = Tariffs.forEndpoint(adapterFor(raw, listed?.endpoint).second))
+        tariff = Tariffs.forEndpoint(adapterBase))
     val settings = p?.contextSettings?.get(raw.model)
     val adjusted = raw.withEffectiveVision(p, _roles.value.resolveConfig(ModelRole.Vision), forceVision = role == ModelRole.Vision)
     val configured = if (settings == null) adjusted.copy(capabilities = adjusted.capabilities.copy(
@@ -225,7 +226,7 @@ fun ProviderStore.modelForRoleConfig(
         headers(p?.sessionHeader, session, p?.id), reasoningEffort = effort, thinkingTypes = listed?.thinkingTypes,
         readTimeoutSeconds = settings?.readTimeoutSeconds,
         serviceTier = p?.requestedServiceTier(raw.model, listed?.endpoint),
-        promptCacheKey = session.id,
+        promptCacheKey = session.id.takeIf { supportsPromptCacheKey(adapterKind, adapterBase) },
     )).metered(source, usage)
 }
 
@@ -301,6 +302,18 @@ fun ProviderStore.clientHeaders(p: Provider): Map<String, String> = headers(p.se
 internal fun ProviderStore.buildModel(cfg: ProviderConfig, apiKey: String?, endpoint: ModelEndpoint?, setup: ClientSetup): ChatModel =
     PageValues.rendering(adapter(cfg, apiKey, endpoint, setup))
 
+/**
+ * 这个模型接入是否发 OpenAI 专属的 `prompt_cache_key`:
+ * Responses 协议(官方 OpenAI、ChatGPT 订阅、xAI 账号)按原样发;
+ * OpenAI 兼容(Chat Completions)只对官方 OpenAI 端点(`https://api.openai.com`)发,
+ * 自定义/第三方兼容网关不发(部分严格网关会直接回 422 且不点名字段)。
+ */
+internal fun supportsPromptCacheKey(kind: ProviderConfig.Kind, baseUrl: String): Boolean = when (kind) {
+    ProviderConfig.Kind.OpenAiResponses, ProviderConfig.Kind.ChatGpt, ProviderConfig.Kind.Xai -> true
+    ProviderConfig.Kind.OpenAiCompat -> OpenAiCompatModel.isOfficialOpenAiEndpoint(baseUrl)
+    ProviderConfig.Kind.Anthropic, ProviderConfig.Kind.Gemini -> false
+}
+
 private fun ProviderStore.adapter(cfg: ProviderConfig, apiKey: String?, endpoint: ModelEndpoint?, setup: ClientSetup): ChatModel {
     val (kind, adapterBase) = adapterFor(cfg, endpoint)
     // 订阅登录用服务商当前的地址(登录时可能换过),配置里存的是添加时的
@@ -324,7 +337,7 @@ private fun ProviderStore.adapter(cfg: ProviderConfig, apiKey: String?, endpoint
                 reasoningEffort = setup.reasoningEffort,
                 keySupplier = pool?.nextKey,
                 keyLedger = pool?.keyLedger,
-                promptCacheKey = setup.promptCacheKey,
+                promptCacheKey = setup.promptCacheKey.takeIf { supportsPromptCacheKey(kind, baseUrl) },
             )
         ProviderConfig.Kind.Anthropic -> AnthropicModel(
             baseUrl, apiKey.orEmpty(), cfg.model, caps, http,

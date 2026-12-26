@@ -17,6 +17,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -34,8 +35,9 @@ import okhttp3.Request
  * (o 系列只认 `max_completion_tokens`,有的服务商有自己的上限)。调用方每轮只执行一个工具调用时([SingleToolCall])
  * 带工具的请求发 `parallel_tool_calls: false`,不少非官方服务商不认。这类可有可无的字段服务端点了名时去掉再发,
  * 这个模型之后都不带(见 [OptionalFields]),不会因为它们让请求失败。
- * 给了 [promptCacheKey](对话的会话号)时发 `prompt_cache_key`,OpenAI 一系据此把同一段对话的请求路由到一处、命中提示词缓存;
- * 它也是可选字段,不认的服务商照上面去掉。
+ * 给了 [promptCacheKey](对话的会话号)时仅对官方 OpenAI 端点(`https://api.openai.com`)发 `prompt_cache_key`,
+ * OpenAI 一系据此把同一段对话的请求路由到一处、命中提示词缓存;第三方/自定义兼容网关不发(部分严格网关会回 422 且不点名字段)。
+ * 官方端点上它仍是可选字段,不认时照上面去掉。
  */
 class OpenAiCompatModel(
     baseUrl: String,
@@ -51,11 +53,12 @@ class OpenAiCompatModel(
     private val keySupplier: (() -> String?)? = null,
     /** 每把密钥的结果交给密钥池记账:被拒(429/401/403)带上 HTTP 状态码,用成功了报一声(见 [KeyLedger])。 */
     private val keyLedger: KeyLedger? = null,
-    /** 发作 `prompt_cache_key` 的对话会话号;null 不发。 */
+    /** 发作 `prompt_cache_key` 的对话会话号;仅官方 OpenAI 端点发,null 或第三方兼容端点不发。 */
     private val promptCacheKey: String? = null,
 ) : ChatAdapter() {
     override val name: String get() = model
     private val endpoint = baseUrl.trimEnd('/') + "/chat/completions"
+    private val effectivePromptCacheKey: String? = promptCacheKey?.takeIf { isOfficialOpenAiEndpoint(baseUrl) }
     private val declaredVia = ReasoningVia.ofField(reasoningField)
     private val maxTokens = OutputLimit.known(capabilities)
     private val optional = OptionalFields()
@@ -67,16 +70,22 @@ class OpenAiCompatModel(
 
     private fun resolveKey(): String? = keySupplier?.invoke()?.takeIf { it.isNotBlank() } ?: apiKey
 
-    private companion object {
-        val MARKABLE_ROLES = setOf("system", "user", "tool")
-        val EPHEMERAL = buildJsonObject { put("type", "ephemeral") }
+    companion object {
+        private val MARKABLE_ROLES = setOf("system", "user", "tool")
+        private val EPHEMERAL = buildJsonObject { put("type", "ephemeral") }
         /** SSE 的最后一件:收到它才算说完。 */
-        const val STREAM_DONE = "[DONE]"
-        const val MAX_TOKENS = "max_tokens"
-        const val PARALLEL_TOOL_CALLS = "parallel_tool_calls"
-        const val PROMPT_CACHE_KEY = "prompt_cache_key"
+        private const val STREAM_DONE = "[DONE]"
+        private const val MAX_TOKENS = "max_tokens"
+        private const val PARALLEL_TOOL_CALLS = "parallel_tool_calls"
+        private const val PROMPT_CACHE_KEY = "prompt_cache_key"
         /** 流式请求里要用量的选项;一些兼容端点能流式生成,却不认它。 */
-        const val STREAM_OPTIONS = "stream_options"
+        private const val STREAM_OPTIONS = "stream_options"
+
+        /** 是否为官方 OpenAI HTTPS 端点(`https://api.openai.com`):只有官方端点发 `prompt_cache_key`。 */
+        fun isOfficialOpenAiEndpoint(baseUrl: String): Boolean {
+            val url = baseUrl.trim().toHttpUrlOrNull() ?: return false
+            return url.isHttps && url.host == "api.openai.com" && url.port == 443
+        }
     }
 
     override suspend fun send(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
@@ -137,37 +146,43 @@ class OpenAiCompatModel(
     ): RawResponse = optional.send(listOfNotNull(
         MAX_TOKENS.takeIf { maxTokens != null },
         PARALLEL_TOOL_CALLS.takeIf { single && tools.isNotEmpty() },
-        PROMPT_CACHE_KEY.takeIf { promptCacheKey != null },
+        PROMPT_CACHE_KEY.takeIf { effectivePromptCacheKey != null },
         STREAM_OPTIONS.takeIf { stream },
     ).map { OptionalFields.Field(it) }, send)
+
+    /** 构造本次发给 `/chat/completions` 的 JSON 请求体([omit] 是这次不发的可选字段)。 */
+    internal fun body(
+        system: String, messages: List<Message>, tools: List<ToolSpec>, stream: Boolean = false,
+        omit: Set<String> = emptySet(), single: Boolean = false,
+    ): JsonObject = buildJsonObject {
+        put("model", model)
+        if (MAX_TOKENS !in omit) maxTokens?.let { put(MAX_TOKENS, it) }
+        reasoningEffort?.let { put("reasoning_effort", it) }
+        // 思考只在带工具的请求里回传(工具调用一步接一步时要接着想);不带工具的旁路调用不需要
+        val replayReasoning = tools.isNotEmpty()
+        // 末尾每次都变的 uncached 消息不参与标记:移动的缓存标记落在它们前面
+        val stable = messages.size - messages.takeLastWhile { it.uncached }.size
+        val wire = listOf(buildJsonObject { put("role", "system"); put("content", system) }) +
+            messages.take(stable).flatMap { serialize(it, replayReasoning) }
+        val tail = messages.drop(stable).flatMap { serialize(it, replayReasoning) }
+        put("messages", JsonArray((if (capabilities.promptCaching == PromptCaching.Explicit) withCacheMarks(wire) else wire) + tail))
+        if (tools.isNotEmpty()) putJsonArray("tools") { tools.forEach { add(toolJson(it)) } }
+        if (single && tools.isNotEmpty() && PARALLEL_TOOL_CALLS !in omit) put(PARALLEL_TOOL_CALLS, false)
+        if (PROMPT_CACHE_KEY !in omit) effectivePromptCacheKey?.let { put(PROMPT_CACHE_KEY, it) }
+        if (stream) {
+            put("stream", true)
+            if (STREAM_OPTIONS !in omit) putJsonObject(STREAM_OPTIONS) { put("include_usage", true) }
+        } else {
+            // 写明不要流式:省掉这一项时有的兼容端点默认按 SSE 回
+            put("stream", false)
+        }
+    }
 
     private suspend fun request(
         system: String, messages: List<Message>, tools: List<ToolSpec>, stream: Boolean,
         omit: Set<String>, single: Boolean, key: String? = resolveKey(),
     ): Request {
-        val payload = buildJsonObject {
-            put("model", model)
-            if (MAX_TOKENS !in omit) maxTokens?.let { put(MAX_TOKENS, it) }
-            reasoningEffort?.let { put("reasoning_effort", it) }
-            // 思考只在带工具的请求里回传(工具调用一步接一步时要接着想);不带工具的旁路调用不需要
-            val replayReasoning = tools.isNotEmpty()
-            // 末尾每次都变的 uncached 消息不参与标记:移动的缓存标记落在它们前面
-            val stable = messages.size - messages.takeLastWhile { it.uncached }.size
-            val wire = listOf(buildJsonObject { put("role", "system"); put("content", system) }) +
-                messages.take(stable).flatMap { serialize(it, replayReasoning) }
-            val tail = messages.drop(stable).flatMap { serialize(it, replayReasoning) }
-            put("messages", JsonArray((if (capabilities.promptCaching == PromptCaching.Explicit) withCacheMarks(wire) else wire) + tail))
-            if (tools.isNotEmpty()) putJsonArray("tools") { tools.forEach { add(toolJson(it)) } }
-            if (single && tools.isNotEmpty() && PARALLEL_TOOL_CALLS !in omit) put(PARALLEL_TOOL_CALLS, false)
-            if (PROMPT_CACHE_KEY !in omit) promptCacheKey?.let { put(PROMPT_CACHE_KEY, it) }
-            if (stream) {
-                put("stream", true)
-                if (STREAM_OPTIONS !in omit) putJsonObject(STREAM_OPTIONS) { put("include_usage", true) }
-            } else {
-                // 写明不要流式:省掉这一项时有的兼容端点默认按 SSE 回
-                put("stream", false)
-            }
-        }
+        val payload = body(system, messages, tools, stream, omit, single)
         return Request.Builder().url(endpoint)
             .header("Accept", if (stream) "text/event-stream" else "application/json")
             .postInference(InferenceProtocol.Chat, payload)

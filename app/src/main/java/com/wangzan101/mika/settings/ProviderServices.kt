@@ -83,8 +83,9 @@ internal fun ProviderStore.meteredWith(
 ): ChatModel {
     val p = provider(cfg.providerId)
     val listed = listedOf(cfg)
+    val (adapterKind, adapterBase) = adapterFor(cfg, listed?.endpoint)
     val source = UsageSource(cfg.providerId, p?.name ?: cfg.name, cfg.model, purpose,
-        tariff = Tariffs.forEndpoint(adapterFor(cfg, listed?.endpoint).second))
+        tariff = Tariffs.forEndpoint(adapterBase))
     val settings = p?.contextSettings?.get(cfg.model)
     val configured = if (settings == null) cfg.copy(capabilities = cfg.capabilities.copy(
         compactionEveryRounds = COMPACTION_EVERY_ROUNDS,
@@ -96,14 +97,14 @@ internal fun ProviderStore.meteredWith(
     val roleEffort = if (useRoleEffort) effortOverride ?: _roles.value.reasoningEffort(role) else effortOverride
     // 主动能力:思考取服务商写明的最低档;回复短的那两种请求另设上限(见 ProactiveModelSetup)
     val (effort, cap) = if (purpose == UsagePurpose.Proactive) {
-        ProactiveModelSetup.of(adapterFor(cfg, listed?.endpoint).first, ReasoningOptions.of(cfg, listed), roleEffort, call)
+        ProactiveModelSetup.of(adapterKind, ReasoningOptions.of(cfg, listed), roleEffort, call)
     } else roleEffort to null
     val key = apiKey(cfg.id)
     return modelFactory(configured, key, listed?.endpoint, ClientSetup(
         headers(p?.sessionHeader, session, p?.id), maxOutputTokens = cap, reasoningEffort = effort,
         thinkingTypes = listed?.thinkingTypes, readTimeoutSeconds = settings?.readTimeoutSeconds,
         serviceTier = p?.requestedServiceTier(cfg.model, listed?.endpoint),
-        promptCacheKey = session.id,
+        promptCacheKey = session.id.takeIf { supportsPromptCacheKey(adapterKind, adapterBase) },
     )).metered(source, usage, beforeRetry = beforeRetry, beforeCall = beforeCall)
 }
 
@@ -293,9 +294,11 @@ suspend fun ProviderStore.probe(
 ): ProbeResult {
     val probeKey = apiKey?.let { KeyPoolManager.shared.parseKeys(it).firstOrNull() ?: it }
     val cfg = ProviderConfig(PROBE_ID, kind, baseUrl, model, caps.copy(toolCalls = true), providerId = providerId)
+    val (adapterKind, adapterBase) = adapterFor(cfg, endpoint)
     val session = ModelSession.fresh()
     val m = modelFactory(cfg, probeKey, endpoint, ClientSetup(
-        headers(sessionHeader, session, providerId), PROBE_MAX_TOKENS, promptCacheKey = session.id,
+        headers(sessionHeader, session, providerId), PROBE_MAX_TOKENS,
+        promptCacheKey = session.id.takeIf { supportsPromptCacheKey(adapterKind, adapterBase) },
     ))
     return try {
         val reply = m.complete(PROBE_SYSTEM, listOf(Message(Role.User, listOf(Part.Text(PROBE_TEXT)), Author.Mika)), listOf(PROBE_TOOL))

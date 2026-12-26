@@ -1581,15 +1581,38 @@ class ProviderStoreTest {
         }
     }
 
-    /** 不用声明会话头:每个服务商建模型时都拿到对话的会话号当 `prompt_cache_key`,主模型、轻量、备援同一段对话一样,换对话就换。 */
+    /**
+     * 自定义/第三方 OpenAI 兼容网关建模型时不带 `prompt_cache_key`;
+     * 官方 OpenAI(Responses 与 Chat Completions)按对话会话号发 `prompt_cache_key`,同一段对话一样,换对话就换。
+     */
     @Test
-    fun promptCacheKeyFollowsTheConversationForEveryProvider() {
+    fun promptCacheKeyOnlySentToOfficialOpenAiAndResponses() {
         val s = store()
-        val p = connected(s)
-        s.use(ModelRole.Main, p.id, "m1", none)
+        val custom = s.connect("BUAA", ProviderConfig.Kind.OpenAiCompat, "http://10.212.82.50:3000/v1", "k", listOf(ListedModel("GLM-5.3-Flash-hangzhou")))
+        val customFallback = connected(s, "Fallback")
+        s.use(ModelRole.Main, custom.id, "GLM-5.3-Flash-hangzhou", none)
+        val fbCfgId = s.ensureConfigId(customFallback.id, "m1", none)!!
+        assertTrue(s.setFallback(ModelRole.Main, 0, fbCfgId))
+        setups.clear()
         val a = ModelSession.of("conv-a")
-        s.modelFor(ModelRole.Main, a); s.modelFor(ModelRole.Light, a); s.modelFor(ModelRole.Main, ModelSession.of("conv-b"))
-        assertEquals(listOf(a.id, a.id, ModelSession.of("conv-b").id), setups.map { it.promptCacheKey })
+        val b = ModelSession.of("conv-b")
+        // modelFor(Main) 会连同备援链一起建(2 次),Light(SameAsMain) 1 次,备援单建 1 次:全部不带 promptCacheKey
+        s.modelFor(ModelRole.Main, a); s.modelFor(ModelRole.Light, a); s.modelForRoleConfig(ModelRole.Main, fbCfgId, a)
+        assertEquals(listOf(null, null, null, null), setups.map { it.promptCacheKey })
+
+        setups.clear()
+        val openaiResponses = s.connect("OpenAI", ProviderConfig.Kind.OpenAiResponses, "https://api.openai.com/v1", "k", listOf(ListedModel("gpt-5")))
+        s.use(ModelRole.Main, openaiResponses.id, "gpt-5", none)
+        val openaiResponsesCfgId = s.configFor(ModelRole.Main)!!.id
+        s.primaryModelFor(ModelRole.Main, a); s.primaryModelFor(ModelRole.Light, a)
+        s.primaryModelFor(ModelRole.Main, b); s.modelForRoleConfig(ModelRole.Main, openaiResponsesCfgId, a)
+        assertEquals(listOf(a.id, a.id, b.id, a.id), setups.map { it.promptCacheKey })
+
+        setups.clear()
+        val openaiCompat = s.connect("OpenAI Compat", ProviderConfig.Kind.OpenAiCompat, "https://api.openai.com/v1", "k", listOf(ListedModel("gpt-4o")))
+        s.use(ModelRole.Main, openaiCompat.id, "gpt-4o", none)
+        s.primaryModelFor(ModelRole.Main, a); s.primaryModelFor(ModelRole.Main, b)
+        assertEquals(listOf(a.id, b.id), setups.map { it.promptCacheKey })
     }
 
     @Test
@@ -1636,13 +1659,14 @@ class ProviderStoreTest {
             val body = req.body.readUtf8()
             assertTrue(body, body.contains("\"tools\"") && body.contains("get_time"))
             assertFalse("Chat Completions 不给回复上限", body.contains("max_tokens"))
+            assertFalse("自定义 OpenAI 兼容端点试调用不发 prompt_cache_key", body.contains("prompt_cache_key"))
 
             server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(400).setBody("""{"error":{"type":"MissingSessionID"}}"""))
             val e = s.probe(ProviderConfig.Kind.OpenAiCompat, url, "sk", null, "m", null, none) as ProbeResult.Failed
             assertTrue(e.error.message.orEmpty(), e.error.message.orEmpty().contains("MissingSessionID"))
             assertNull(server.takeRequest().getHeader("x-test-session"))
 
-            // Responses 不给回复上限;回了函数调用就算通过
+            // Responses 不给回复上限;回了函数调用就算通过,并照常带 prompt_cache_key
             server.enqueue(okhttp3.mockwebserver.MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
                 "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"get_time\",\"arguments\":\"{}\"}}\n\n" +
                     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
@@ -1654,6 +1678,7 @@ class ProviderStoreTest {
             val responsesBody = responses.body.readUtf8()
             assertFalse(responsesBody.contains("max_output_tokens"))
             assertTrue(responsesBody.contains("get_time"))
+            assertTrue("Responses 试调用照常发 prompt_cache_key", responsesBody.contains("prompt_cache_key"))
         } finally {
             server.shutdown()
         }
